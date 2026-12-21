@@ -59,14 +59,17 @@
     }
 
     .vocab-word {
-      background: linear-gradient(180deg, transparent 72%, #A7F3D0 72%);
-      border-bottom: 2px dashed #10B981;
-      border-radius: 4px;
-      padding: 0 3px;
+      background-color: #D1FAE5;
+      border-bottom: 2.5px dashed #059669;
+      border-radius: 6px;
+      padding: 0 5px;
+      margin: 0 1px;
       cursor: pointer;
-      font-weight: 600;
+      font-weight: 700;
       color: #065F46;
+      display: inline;
       transition: all 0.2s ease;
+      -webkit-tap-highlight-color: rgba(16, 185, 129, 0.25);
     }
     .vocab-word:hover, .vocab-word:focus {
       background: #D1FAE5;
@@ -2974,38 +2977,102 @@
       }[m]));
     }
 
+    function normalizeHeb(str) {
+      return stripNikud(str)
+        .replace(/["״׳']/g, '')
+        .replace(/[.,!?:;()\[\]{}—–\-]/g, '')
+        .trim();
+    }
+
+    function matchesVocabKey(wordPlain, keyPlain) {
+      if (!wordPlain || !keyPlain) return false;
+      if (wordPlain === keyPlain) return true;
+      // Support 1 or 2 letter Hebrew prefixes: ה, ו, ב, ל, כ, מ, ש
+      if (wordPlain.length > keyPlain.length && wordPlain.endsWith(keyPlain)) {
+        const prefix = wordPlain.slice(0, wordPlain.length - keyPlain.length);
+        if (/^[הוכלבמש]{1,2}$/.test(prefix)) return true;
+      }
+      return false;
+    }
+
     function decorateWithVocab(text, vocabObj) {
       const keys = Object.keys(vocabObj || {});
       if (!keys.length) return escapeHtml(text);
 
-      // Sort longest keys first so multi-word phrases match before single words
-      const sortedKeys = [...keys].sort((a, b) => stripNikud(b).length - stripNikud(a).length);
-      const placeholders = [];
-
-      let working = text;
-      sortedKeys.forEach(wordNikud => {
-        const keyPlain = stripNikud(wordNikud);
-        if (!keyPlain) return;
-        const safeKey = escapeHtml(wordNikud);
-
-        // Match phrase or word with optional Hebrew prefix (ה/ו/ב/ל/כ/מ/ש + nikud)
-        const parts = keyPlain.split(/\s+/).map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-        const nikudOpt = '[\\u0591-\\u05C7]*';
-        const flexWord = parts.map(p => p.split('').map(ch => ch + nikudOpt).join('')).join('\\s+');
-        const re = new RegExp('(^|[\\s"״\'(\[])(([הוכלבמש]' + nikudOpt + ')?' + flexWord + ')(?=$|[\\s.,!?:;"״\')\]])', 'g');
-
-        working = working.replace(re, (match, lead, foundWord) => {
-          const token = `\u0000${placeholders.length}\u0000`;
-          placeholders.push(`<button type="button" class="vocab-word" data-vocab="${safeKey}">${escapeHtml(foundWord)}</button>`);
-          return lead + token;
-        });
+      // Prepare normalized lookup entries sorted longest phrase first
+      const singleEntries = [];
+      const phraseEntries = [];
+      keys.forEach(k => {
+        const norm = normalizeHeb(k);
+        if (!norm) return;
+        const parts = norm.split(/\s+/);
+        if (parts.length > 1) {
+          phraseEntries.push({ key: k, parts });
+        } else {
+          singleEntries.push({ key: k, norm });
+        }
       });
+      phraseEntries.sort((a, b) => b.parts.length - a.parts.length);
+      singleEntries.sort((a, b) => b.norm.length - a.norm.length);
 
-      let html = escapeHtml(working);
-      placeholders.forEach((btnHtml, i) => {
-        html = html.replace(`\u0000${i}\u0000`, btnHtml);
-      });
-      return html;
+      // Tokenize preserving exact whitespace
+      const tokens = text.split(/(\s+)/);
+      const out = [];
+      let i = 0;
+
+      while (i < tokens.length) {
+        const tok = tokens[i];
+        if (!tok || /^\s+$/.test(tok)) {
+          out.push(escapeHtml(tok));
+          i++;
+          continue;
+        }
+
+        // Try multi-word phrase match starting at token i
+        let phraseMatched = false;
+        for (const pe of phraseEntries) {
+          const needed = pe.parts.length;
+          const wordIndices = [];
+          let j = i;
+          while (j < tokens.length && wordIndices.length < needed) {
+            if (!/^\s+$/.test(tokens[j]) && tokens[j] !== '') wordIndices.push(j);
+            j++;
+          }
+          if (wordIndices.length === needed) {
+            const ok = pe.parts.every((part, idx) => {
+              const wNorm = normalizeHeb(tokens[wordIndices[idx]]);
+              return idx === 0 ? matchesVocabKey(wNorm, part) : (wNorm === part);
+            });
+            if (ok) {
+              const rawSpan = tokens.slice(i, wordIndices[needed - 1] + 1).join('');
+              const safeKey = escapeHtml(pe.key);
+              out.push(`<button type="button" class="vocab-word" data-vocab="${safeKey}">${escapeHtml(rawSpan)}</button>`);
+              i = wordIndices[needed - 1] + 1;
+              phraseMatched = true;
+              break;
+            }
+          }
+        }
+        if (phraseMatched) continue;
+
+        // Try single-word match (preserving leading/trailing punctuation outside button)
+        const m = tok.match(/^([("'\[״׳]*)(.*?)([.,!?:;)"'\]״׳]*)$/);
+        const lead = m ? m[1] : '';
+        const core = m ? m[2] : tok;
+        const trail = m ? m[3] : '';
+        const coreNorm = normalizeHeb(core);
+
+        const hit = singleEntries.find(se => matchesVocabKey(coreNorm, se.norm));
+        if (hit) {
+          const safeKey = escapeHtml(hit.key);
+          out.push(escapeHtml(lead) + `<button type="button" class="vocab-word" data-vocab="${safeKey}">${escapeHtml(core)}</button>` + escapeHtml(trail));
+        } else {
+          out.push(escapeHtml(tok));
+        }
+        i++;
+      }
+
+      return out.join('');
     }
 
     // =====================================================
